@@ -68,13 +68,6 @@ DAILY_COPY_BLOCKS = [
 ]
 REFERRER_COPY_BLOCKS = [("A:G", REFERRER_COLS)]
 
-SITE_DOMAIN = "ktmmobile.com"
-SEARCH_HOST_RE = re.compile(
-    r"^(www\.)?google\.[a-z.]+$|^com\.google\.android\.googlequicksearchbox$"
-    r"|(^|\.)search\.(naver\.com|daum\.net|zum\.com|yahoo\.com|yahoo\.co\.jp|brave\.com)$"
-    r"|^(www\.|m\.)?naver\.com$|^(www\.|m\.)?daum\.net$|(^|\.)bing\.com$|(^|\.)duckduckgo\.com$"
-    r"|^(www\.)?yandex\.[a-z.]+$|(^|\.)baidu\.com$|(^|\.)ecosia\.org$")
-
 GSC_TABLE = "tbl_gsc"
 GSC_API = "https://www.googleapis.com/webmasters/v3"
 GSC_SITE_KEYWORD = "ktmmobile.com"
@@ -143,23 +136,14 @@ def channel_bucket(channel):
     return channel if channel in CHANNELS else OTHER_CHANNEL
 
 
-def classify_referrer(referrer):
-    """(리퍼러 구분, 표시 주소) 반환. 쿼리스트링은 ntcartSeq만 남김"""
+def clean_referrer(referrer):
+    """쿼리스트링은 ntcartSeq만 남긴 주소"""
     if not referrer or referrer == "(not set)":
-        return "리퍼러 없음", "(없음)"
+        return "(없음)"
     u = urlsplit(referrer)
-    host = (u.hostname or "").lower()
-    address = f"{u.scheme}://{host}{u.path}"
+    address = f"{u.scheme}://{(u.hostname or '').lower()}{u.path}"
     seq = parse_qs(u.query).get("ntcartSeq")
-    if seq:
-        address += f"?ntcartSeq={seq[0]}"
-    if host == SITE_DOMAIN or host.endswith("." + SITE_DOMAIN):
-        return "사이트 내부", address
-    if any(re.search(pat, host) for _, pat in AI_SOURCES):
-        return "AI", address
-    if SEARCH_HOST_RE.search(host):
-        return "검색", address
-    return "외부 사이트", address
+    return f"{address}?ntcartSeq={seq[0]}" if seq else address
 
 
 def collect_day(client, property_id, day):
@@ -198,13 +182,14 @@ def collect_day(client, property_id, day):
             d["가입시작" if r["eventName"] in START_EVENTS else "가입완료"] += r[CONVERSION_METRIC]
 
         grouped = defaultdict(lambda: [0, 0])
-        for r in run(client, property_id, day, day, ["pageReferrer"], ["screenPageViews", "sessions"], on_page):
-            g = grouped[classify_referrer(r["pageReferrer"])]
+        for r in run(client, property_id, day, day, ["sessionDefaultChannelGroup", "pageReferrer"],
+                     ["screenPageViews", "sessions"], on_page):
+            g = grouped[(r["sessionDefaultChannelGroup"], clean_referrer(r["pageReferrer"]))]
             g[0] += r["screenPageViews"]
             g[1] += r["sessions"]
-        for (kind, address), (views, sessions) in sorted(grouped.items(), key=lambda x: (-x[1][0], x[0])):
+        for (channel, address), (views, sessions) in sorted(grouped.items(), key=lambda x: (-x[1][0], x[0])):
             if views:
-                referrers.append([week_label(week_of(day)), day, name, kind, address, views, sessions])
+                referrers.append([week_label(week_of(day)), day, name, channel, address, views, sessions])
     return daily, referrers, seen_events
 
 
@@ -558,8 +543,8 @@ def _fill_referrers(wb, daily, referrers, warnings):
     letters = [h[c] for c in REFERRER_COLS]
     last = wb.table_last_row(REFERRER_TABLE)
     refreshed = {excel_serial(d) for d, _, _ in daily}
-    kept = [[w, _num(d), name, kind, addr, _num(v), _num(n)]
-            for w, d, name, kind, addr, v, n in wb.read_cells(SHEET_REFERRER, letters, 2, last)
+    kept = [[w, _num(d), name, channel, addr, _num(v), _num(n)]
+            for w, d, name, channel, addr, v, n in wb.read_cells(SHEET_REFERRER, letters, 2, last)
             if _num(d) not in refreshed]
     new = [[w, excel_serial(d), *rest] for w, d, *rest in referrers]
     merged = sorted(kept + new, key=lambda x: x[1] if x[1] is not None else float("inf"))

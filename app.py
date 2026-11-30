@@ -1162,9 +1162,9 @@ def render_content_tab(st):
         st.write(", ".join(st.session_state.get("content_events", [])) or "(없음)")
 
     st.subheader("일별 리퍼러")
-    st.caption("콘텐츠 페이지 조회 직전 주소입니다. 주소의 파라미터는 ntcartSeq만 남기고 합산합니다. "
+    st.caption("GA4 기본 채널 그룹별 페이지 리퍼러(콘텐츠 페이지 조회 직전 주소)입니다. 주소의 파라미터는 ntcartSeq만 남기고 합산합니다. "
                "복사할 때는 '일별 리퍼러' 시트의 첫 빈 행 A열에 붙여넣으세요.")
-    st.dataframe(ref_df, use_container_width=True, hide_index=True)
+    st.dataframe(ref_df.rename(columns={"리퍼러 구분": "기본 채널"}), use_container_width=True, hide_index=True)
     copy_blocks_buttons(ref_df, cr.REFERRER_COPY_BLOCKS, cr.block_tsv)
 
     gsc = st.session_state.get("content_gsc")
