@@ -1062,8 +1062,8 @@ def render_content_tab(st):
     from google.auth.transport.requests import AuthorizedSession
     from google.oauth2.credentials import Credentials as OAuthCredentials
 
-    st.caption("주차별·콘텐츠별 GA4·Search Console 성과를 조회하고 주간 리포트 엑셀의 "
-               "'콘텐츠별 성과'·'채널별 전환'·'GSC 검색어' 시트를 채웁니다.")
+    st.caption("GA4 일별 성과·일별 페이지 리퍼러와 Search Console 주별 성과를 조회해 리포트 엑셀의 "
+               "'GA4 일별'·'일별 리퍼러'·'GSC 주간' 시트를 채웁니다.")
 
     token = st.session_state.get("oauth_token") or {}
     if not token.get("access_token"):
@@ -1071,36 +1071,40 @@ def render_content_tab(st):
         return
     st.success("✅ Google 로그인 완료 (GA4 API 연동 탭과 공유)")
 
-    today = datetime.date.today()
-    all_weeks = list(range(1, cr.N_WEEKS + 1))
-    col_p, col_w = st.columns([1, 2])
+    today = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=9))).date()
+    first, last = cr.WEEK1_START, cr.report_end()
+    default_end = min(max(today - datetime.timedelta(days=1), first), last)
+    default_start = max(default_end - datetime.timedelta(days=6), first)
+    col_p, col_d = st.columns([1, 2])
     with col_p:
         property_id = st.text_input("GA4 Property ID", value=cr.PROPERTY_ID, key="content_property_id")
+    with col_d:
+        period = st.date_input("GA4·리퍼러 조회 기간 (일별)", value=(default_start, default_end),
+                               min_value=first, max_value=last, key="content_period")
+    col_w, col_s, col_n = st.columns([2, 2, 1])
     with col_w:
-        weeks = st.multiselect("주차 (기본: 끝난 주차 전부)", all_weeks, default=cr.finished_weeks(today),
-                               format_func=cr.week_label, key="content_weeks")
-    col_s, col_n = st.columns([2, 1])
+        weeks = st.multiselect("Search Console 주차 (비우면 GSC 생략)", list(range(1, cr.N_WEEKS + 1)),
+                               default=cr.finished_weeks(today)[-1:], format_func=cr.week_label,
+                               key="content_gsc_weeks")
     with col_s:
         gsc_site = st.text_input("Search Console 속성 (비우면 자동 선택)", key="content_gsc_site",
                                  placeholder="예: sc-domain:ktmmobile.com")
     with col_n:
-        top_n = st.number_input("콘텐츠·주차별 검색어 수", min_value=1, max_value=100, value=4,
-                                key="content_gsc_top", help="GSC 검색어 표는 100행까지입니다. 8주×3콘텐츠 기준 4개까지 들어갑니다.")
+        top_n = st.number_input("콘텐츠·주차별 검색어 수", min_value=1, max_value=200, value=24, key="content_gsc_top_n",
+                                help="GSC 주간 표의 검색어는 576행까지입니다. 8주×3콘텐츠 기준 24개까지 들어갑니다.")
 
-    if "webmasters" not in str(token.get("scope", "webmasters")):
+    if weeks and "webmasters" not in str(token.get("scope", "webmasters")):
         st.info("Search Console 권한이 없는 로그인입니다. GA4 API 연동 탭에서 로그아웃 후 다시 로그인해주세요.")
-
-    unfinished = [cr.week_label(i) for i in weeks if cr.week_range(i)[1] >= today]
-    if unfinished:
-        st.warning(f"아직 안 끝난 주차는 부분 데이터입니다: {', '.join(unfinished)}")
-    gsc_pending = [cr.week_label(i) for i in weeks
-                   if today > cr.week_range(i)[1] and (today - cr.week_range(i)[1]).days < cr.GSC_DELAY_DAYS]
+    period_ok = len(period) == 2
+    if period_ok and period[1] >= today - datetime.timedelta(days=1):
+        st.caption("※ GA4는 집계가 하루 이틀 늦게 확정되어 어제·오늘 값은 바뀔 수 있습니다.")
+    gsc_pending = [cr.week_label(i) for i in weeks if (today - cr.week_range(i)[1]).days < cr.GSC_DELAY_DAYS]
     if gsc_pending:
         st.warning(f"Search Console은 2~3일 늦게 확정되어 값이 달라질 수 있습니다: {', '.join(gsc_pending)}")
 
     if st.button("📡 내재화컨텐츠 데이터 가져오기", type="primary",
-                 disabled=not (weeks and property_id), key="content_fetch_btn"):
-        for k in ("content_results", "content_gsc", "content_gsc_error", "content_gsc_site_used"):
+                 disabled=not (period_ok and property_id), key="content_fetch_btn"):
+        for k in ("content_daily", "content_gsc", "content_gsc_error", "content_gsc_site_used"):
             st.session_state.pop(k, None)
         try:
             creds = OAuthCredentials(
@@ -1110,29 +1114,26 @@ def render_content_tab(st):
                 client_secret=st.secrets.get("GOOGLE_CLIENT_SECRET", ""),
             )
             client = BetaAnalyticsDataClient(credentials=creds)
-            results, events = {}, set()
-            progress = st.progress(0.0)
-            for n, i in enumerate(sorted(weeks), 1):
-                progress.progress((n - 1) / len(weeks), text=f"{cr.week_label(i)} 조회 중…")
-                s, e = cr.week_range(i)
-                cdata, hdata, seen = cr.collect_week(client, str(property_id).strip(), s, e)
-                results[i] = (cdata, hdata)
-                events |= seen
-            st.session_state["content_results"] = results
+            progress = st.progress(0.0, text="GA4 일별 조회 중…")
+            daily, referrers, events = cr.collect_daily(
+                client, str(property_id).strip(), period[0], period[1],
+                on_progress=lambda n, total: progress.progress(n / total, text=f"GA4 일별 조회 중… {n}/{total}일"))
+            st.session_state["content_daily"] = (daily, referrers)
             st.session_state["content_events"] = sorted(events)
 
             # GSC 실패해도 GA4 결과는 유지
-            try:
-                session = AuthorizedSession(creds)
-                site = gsc_site.strip() or cr.pick_gsc_site(session)
-                gsc = {}
-                for n, i in enumerate(sorted(weeks), 1):
-                    progress.progress((n - 1) / len(weeks), text=f"{cr.week_label(i)} Search Console 조회 중…")
-                    gsc[i] = cr.collect_gsc_week(session, site, i, int(top_n))
-                st.session_state["content_gsc"] = gsc
-                st.session_state["content_gsc_site_used"] = site
-            except Exception as gsc_err:
-                st.session_state["content_gsc_error"] = cr.gsc_error_message(gsc_err)
+            if weeks:
+                try:
+                    session = AuthorizedSession(creds)
+                    site = gsc_site.strip() or cr.pick_gsc_site(session)
+                    gsc = {}
+                    for n, i in enumerate(sorted(weeks), 1):
+                        progress.progress((n - 1) / len(weeks), text=f"{cr.week_label(i)} Search Console 조회 중…")
+                        gsc[i] = cr.collect_gsc_week(session, site, i, int(top_n))
+                    st.session_state["content_gsc"] = gsc
+                    st.session_state["content_gsc_site_used"] = site
+                except Exception as gsc_err:
+                    st.session_state["content_gsc_error"] = cr.gsc_error_message(gsc_err)
             progress.empty()
         except Exception as e:
             err = str(e)
@@ -1143,37 +1144,42 @@ def render_content_tab(st):
             else:
                 st.error(err)
 
-    results = st.session_state.get("content_results")
-    if not results:
+    if "content_daily" not in st.session_state:
         return
 
-    content_df, channel_df = cr.to_frames(results)
-    content_view = content_df.copy()
-    content_view["평균 참여율"] = content_view["평균 참여율"].map(
-        lambda v: "-" if pd.isna(v) else f"{v * 100:.2f}%")
-    st.subheader("콘텐츠별 성과")
-    st.dataframe(content_view, use_container_width=True, hide_index=True)
-    st.caption("파란색 입력 칸만 복사합니다. 해당 주차 첫 행의 시작 열에 붙여넣으세요.")
-    copy_blocks_buttons(content_df, cr.CONTENT_COPY_BLOCKS, cr.block_tsv)
-    st.subheader("채널별 전환")
-    st.dataframe(channel_df, use_container_width=True, hide_index=True)
-    copy_blocks_buttons(channel_df, cr.CHANNEL_COPY_BLOCKS, cr.block_tsv)
+    daily, referrers = st.session_state["content_daily"]
+    daily_df, ref_df = cr.daily_frames(daily, referrers)
+    first_day = min(d for d, _, _ in daily)
+    last_day = max(d for d, _, _ in daily)
+    row = cr.daily_start_row(first_day)
+
+    st.subheader("GA4 일별")
+    st.caption(f"{first_day} ~ {last_day} · 파란색 입력 칸만 복사합니다. "
+               f"'GA4 일별' 시트의 **E{row} / P{row} / R{row}** 칸에 각각 붙여넣으세요.")
+    st.dataframe(daily_df, use_container_width=True, hide_index=True)
+    copy_blocks_buttons(daily_df, cr.DAILY_COPY_BLOCKS, cr.block_tsv)
     with st.expander("집계한 가입 이벤트"):
         st.write(", ".join(st.session_state.get("content_events", [])) or "(없음)")
+
+    st.subheader("일별 리퍼러")
+    st.caption("콘텐츠 페이지 조회 직전 주소입니다. 주소의 파라미터는 ntcartSeq만 남기고 합산합니다. "
+               "복사할 때는 '일별 리퍼러' 시트의 첫 빈 행 A열에 붙여넣으세요.")
+    st.dataframe(ref_df, use_container_width=True, hide_index=True)
+    copy_blocks_buttons(ref_df, cr.REFERRER_COPY_BLOCKS, cr.block_tsv)
 
     gsc = st.session_state.get("content_gsc")
     if st.session_state.get("content_gsc_error"):
         st.error(st.session_state["content_gsc_error"])
     if gsc:
         gsc_summary, gsc_queries, gsc_pages = cr.gsc_frames(gsc)
-        st.subheader("Search Console 콘텐츠별")
+        st.subheader("GSC 주간 (전체)")
         st.caption(f"속성: {st.session_state.get('content_gsc_site_used', '')} · 평균 순위는 노출수 가중 평균")
         if gsc_pages.empty:
             st.warning("콘텐츠 URL에 잡힌 데이터가 없습니다. Search Console의 대표 URL(canonical)이 "
                        "파라미터 없는 주소로 묶였는지 확인해주세요.")
         st.dataframe(gsc_summary, use_container_width=True, hide_index=True)
         copy_blocks_buttons(gsc_summary, cr.GSC_CONTENT_COPY_BLOCKS, cr.block_tsv)
-        st.subheader("Search Console 검색어")
+        st.subheader("GSC 주간 (검색어)")
         st.dataframe(gsc_queries, use_container_width=True, hide_index=True)
         copy_blocks_buttons(gsc_queries, cr.GSC_QUERY_COPY_BLOCKS, cr.block_tsv)
         with st.expander("집계된 Search Console URL"):
@@ -1181,17 +1187,17 @@ def render_content_tab(st):
 
     st.divider()
     st.subheader("리포트 엑셀에 입력")
-    uploaded = st.file_uploader("KT M모바일_내재화컨텐츠_주간리포트.xlsx 업로드", type=["xlsx"], key="content_xlsx")
+    uploaded = st.file_uploader("KT M모바일_내재화컨텐츠_리포트_GA4일별_GSC주별.xlsx 업로드", type=["xlsx"], key="content_xlsx")
     if uploaded:
         try:
-            filled, warnings = cr.fill_report(uploaded.getvalue(), results, gsc)
+            filled, warnings = cr.fill_report(uploaded.getvalue(), daily, referrers, gsc)
         except Exception as e:
             st.error(str(e))
             return
         for w in warnings:
             st.warning(w)
         st.download_button("📥 입력 완료된 리포트 다운로드", data=filled,
-            file_name=uploaded.name.rsplit(".", 1)[0] + "_GA4입력.xlsx",
+            file_name=uploaded.name.rsplit(".", 1)[0] + "_입력.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             key="content_dl")
 
