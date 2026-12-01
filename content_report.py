@@ -50,15 +50,15 @@ CHANNELS = ["Direct", "Organic Search", "Referral", "AI Assistant", "Organic Soc
 OTHER_CHANNEL = "기타"
 
 SHEET_DAILY = "GA4 일별"
-SHEET_REFERRER = "일별 리퍼러"
+SHEET_REFERRER = "리퍼러 데이터"
 SHEET_GSC = "GSC 주간"
 GSC_TOTAL = "(전체)"
 
 AI_COLS = [name for name, _ in AI_SOURCES]
 DAILY_KEYS = ["날짜", "콘텐츠", "유입채널"]
 DAILY_COLS = ["세션", "참여 세션", "페이지뷰 수", "참여시간(초)", "유입 세션", "오가닉 세션"] + AI_COLS + ["가입시작", "가입완료"]
-REFERRER_COLS = ["주차", "날짜", "콘텐츠", "리퍼러 구분", "페이지 리퍼러", "페이지뷰 수", "세션"]
-REFERRER_TABLE = "tbl_referrer"
+REFERRER_COLS = ["주차", "일자", "콘텐츠", "세션 채널 그룹", "리퍼러 구분", "페이지 리퍼러", "페이지뷰 수", "세션"]
+REFERRER_TABLE = "tbl_refdata"
 
 # 수식 열을 덮어쓰지 않도록 리포트 시트의 연속된 입력 칸 단위로 복사
 DAILY_COPY_BLOCKS = [
@@ -66,7 +66,15 @@ DAILY_COPY_BLOCKS = [
     ("P", ["가입시작"]),
     ("R", ["가입완료"]),
 ]
-REFERRER_COPY_BLOCKS = [("A:G", REFERRER_COLS)]
+REFERRER_COPY_BLOCKS = [("A:H", REFERRER_COLS)]
+
+SITE_HOST = "ktmmobile.com"
+AI_UTM_REGEX = r"utm_source=[^&]*(chatgpt|openai|perplexity|gemini|claude|copilot)"
+SEARCH_HOSTS = (
+    r"^(www\.)?google\.[a-z.]+$|^com\.google\.android\.googlequicksearchbox$"
+    r"|(^|\.)search\.(naver\.com|daum\.net|zum\.com|yahoo\.com|yahoo\.co\.jp|brave\.com)$"
+    r"|^(www\.|m\.)?naver\.com$|^(www\.|m\.)?daum\.net$|(^|\.)bing\.com$|(^|\.)duckduckgo\.com$"
+    r"|^(www\.)?yandex\.[a-z.]+$|(^|\.)baidu\.com$|(^|\.)ecosia\.org$")
 
 GSC_TABLE = "tbl_gsc"
 GSC_API = "https://www.googleapis.com/webmasters/v3"
@@ -104,6 +112,11 @@ def _and(*exprs):
     return FilterExpression(and_group=FilterExpressionList(expressions=list(exprs)))
 
 
+def _not(expr):
+    from google.analytics.data_v1beta.types import FilterExpression
+    return FilterExpression(not_expression=expr)
+
+
 def run(client, property_id, start, end, dims, mets, flt):
     from google.analytics.data_v1beta.types import DateRange, Dimension, Metric, RunReportRequest
     rows, offset = [], 0
@@ -136,14 +149,26 @@ def channel_bucket(channel):
     return channel if channel in CHANNELS else OTHER_CHANNEL
 
 
-def clean_referrer(referrer):
-    """쿼리스트링은 ntcartSeq만 남긴 주소"""
-    if not referrer or referrer == "(not set)":
-        return "(없음)"
-    u = urlsplit(referrer)
-    address = f"{u.scheme}://{(u.hostname or '').lower()}{u.path}"
+def classify_referrer(referrer, ai_utm):
+    """(리퍼러 구분, 페이지 리퍼러) 반환. ai_utm: 조회된 콘텐츠 URL의 utm_source가 AI인지"""
+    ref = (referrer or "").strip()
+    if ref in ("", "(not set)"):
+        if ai_utm:
+            return "AI", "(리퍼러 없음 · utm으로 AI 판별)"
+        return "리퍼러 없음", "(리퍼러 없음)"
+    u = urlsplit(ref if "://" in ref else "https://" + ref)
+    host = u.netloc.lower()
+    address = f"{u.scheme}://{host}{u.path}"
     seq = parse_qs(u.query).get("ntcartSeq")
-    return f"{address}?ntcartSeq={seq[0]}" if seq else address
+    if seq:
+        address += f"?ntcartSeq={seq[0]}"
+    if SITE_HOST in host:
+        return "사이트 내부", address
+    if any(re.search(pat, host) for _, pat in AI_SOURCES):
+        return "AI", address
+    if re.search(SEARCH_HOSTS, host):
+        return "검색", address
+    return "외부 사이트", address
 
 
 def collect_day(client, property_id, day):
@@ -181,15 +206,20 @@ def collect_day(client, property_id, day):
             d = daily[(day, name, channel_bucket(r["sessionDefaultChannelGroup"]))]
             d["가입시작" if r["eventName"] in START_EVENTS else "가입완료"] += r[CONVERSION_METRIC]
 
+        # 페이지 URL을 차원으로 넣으면 세션이 쪼개져, AI utm 여부만 필터로 나눠 조회
         grouped = defaultdict(lambda: [0, 0])
-        for r in run(client, property_id, day, day, ["sessionDefaultChannelGroup", "pageReferrer"],
-                     ["screenPageViews", "sessions"], on_page):
-            g = grouped[(r["sessionDefaultChannelGroup"], clean_referrer(r["pageReferrer"]))]
-            g[0] += r["screenPageViews"]
-            g[1] += r["sessions"]
-        for (channel, address), (views, sessions) in sorted(grouped.items(), key=lambda x: (-x[1][0], x[0])):
+        ai_utm_page = _filter("pagePathPlusQueryString", AI_UTM_REGEX)
+        for ai_utm, page_filter in ((False, _not(ai_utm_page)), (True, ai_utm_page)):
+            for r in run(client, property_id, day, day, ["sessionDefaultChannelGroup", "pageReferrer"],
+                         ["screenPageViews", "sessions"], _and(on_page, page_filter)):
+                kind, address = classify_referrer(r["pageReferrer"], ai_utm)
+                g = grouped[(r["sessionDefaultChannelGroup"], kind, address)]
+                g[0] += r["screenPageViews"]
+                g[1] += r["sessions"]
+        for (channel, kind, address), (views, sessions) in sorted(grouped.items(), key=lambda x: (-x[1][0], x[0])):
             if views:
-                referrers.append([week_label(week_of(day)), day, name, channel, address, views, sessions])
+                referrers.append([week_label(week_of(day)), day_label(day), name, channel, kind, address,
+                                  views, sessions])
     return daily, referrers, seen_events
 
 
@@ -217,8 +247,7 @@ def collect_daily(client, property_id, start, end, on_progress=None):
 def daily_frames(daily, referrers):
     ga4 = pd.DataFrame([{"주차": week_label(week_of(d)), "날짜": d.isoformat(), "콘텐츠": name, "유입채널": ch, **vals}
                         for (d, name, ch), vals in daily.items()])
-    ref = pd.DataFrame([[w, d.isoformat(), *rest] for w, d, *rest in referrers], columns=REFERRER_COLS)
-    return ga4, ref
+    return ga4, pd.DataFrame(referrers, columns=REFERRER_COLS)
 
 
 # ── Search Console ───────────────────────────────────────────────────────────
@@ -335,6 +364,10 @@ def daily_start_row(day):
     return 2 + (day - WEEK1_START).days * len(CONTENTS) * (len(CHANNELS) + 1)
 
 
+def day_label(day):
+    return f"{day.isoformat()}({'월화수목금토일'[day.weekday()]})"
+
+
 def excel_serial(day):
     return (day - dt.date(1899, 12, 30)).days
 
@@ -449,6 +482,27 @@ class Workbook:
                     return int(re.search(r'\bref="[A-Z]+\d+:[A-Z]+(\d+)"', xml).group(1))
         raise ValueError(f"엑셀에서 표를 못 찾음: {table}")
 
+    def replace_table_rows(self, sheet, table, letters, rows):
+        """2행부터 전부 다시 쓰고 표 범위를 행 수에 맞춤 (서식은 기존 2행 기준)"""
+        path = self.sheet_paths[sheet]
+        xml = self.files[path].decode("utf-8")
+        template = next(m for m in ROW_RE.finditer(xml) if m.group(1) == "2")
+        attrs = {cm.group(1): cm.group(3) for cm in CELL_RE.finditer(template.group(3) or "")}
+        header = next(m for m in ROW_RE.finditer(xml) if m.group(1) == "1").group(0)
+        body = "".join(
+            f'<row r="{r}"{template.group(2)}>'
+            + "".join(new_cell(c, r, attrs.get(c, ""), v) for c, v in zip(letters, row)) + "</row>"
+            for r, row in enumerate(rows, 2))
+        xml = xml[:xml.index("<sheetData>")] + "<sheetData>" + header + body + xml[xml.index("</sheetData>"):]
+        ref = f"{letters[0]}1:{letters[-1]}{len(rows) + 1}"
+        self.files[path] = re.sub(r'<dimension ref="[^"]*"', f'<dimension ref="{ref}"', xml).encode("utf-8")
+        for n, data in self.files.items():
+            if n.startswith("xl/tables/") and f' name="{table}"' in data.decode("utf-8"):
+                t = re.sub(r'(<(?:table|autoFilter)\b[^>]*?\bref=")[^"]*"', rf'\g<1>{ref}"', data.decode("utf-8"))
+                self.files[n] = t.encode("utf-8")
+                return
+        raise ValueError(f"엑셀에서 표를 못 찾음: {table}")
+
     def write_numbers(self, sheet, values):
         path = self.sheet_paths[sheet]
         xml = self.files[path].decode("utf-8")
@@ -538,28 +592,20 @@ def _fill_daily(wb, daily, warnings):
     wb.write_numbers(SHEET_DAILY, out)
 
 
-def _fill_referrers(wb, daily, referrers, warnings):
+def _fill_referrers(wb, daily, referrers):
     h = _header(wb, SHEET_REFERRER, REFERRER_COLS)
     letters = [h[c] for c in REFERRER_COLS]
-    last = wb.table_last_row(REFERRER_TABLE)
-    refreshed = {excel_serial(d) for d, _, _ in daily}
-    kept = [[w, _num(d), name, channel, addr, _num(v), _num(n)]
-            for w, d, name, channel, addr, v, n in wb.read_cells(SHEET_REFERRER, letters, 2, last)
-            if _num(d) not in refreshed]
-    new = [[w, excel_serial(d), *rest] for w, d, *rest in referrers]
-    merged = sorted(kept + new, key=lambda x: x[1] if x[1] is not None else float("inf"))
-    _write_table(wb, SHEET_REFERRER, letters, 2, last, merged, warnings)
+    refreshed = {day_label(d) for d, _, _ in daily}
+    kept = [[*row[:6], _num(row[6]), _num(row[7])]
+            for row in wb.read_cells(SHEET_REFERRER, letters, 2, 1048576) if row[1] not in refreshed]
+    merged = sorted(kept + referrers, key=lambda x: x[1])
+    wb.replace_table_rows(SHEET_REFERRER, REFERRER_TABLE, letters, merged or [[None] * len(letters)])
 
 
 def _fill_gsc(wb, gsc, warnings):
     h = _header(wb, SHEET_GSC, GSC_QUERY_COLS)
     letters = [h[c] for c in GSC_QUERY_COLS]
-    rows = wb.find_rows(SHEET_GSC, [h["주차"], h["콘텐츠"], h["검색어"]])
-    totals = {k: r for k, r in rows.items() if k[2] == GSC_TOTAL}
-    if not totals:
-        raise ValueError(f"'{SHEET_GSC}' 시트에서 {GSC_TOTAL} 행을 못 찾음")
-
-    out, refreshed, new = {}, set(), []
+    refreshed, new = set(), []
     for i, (summary, queries, pages) in gsc.items():
         label = week_label(i)
         found = {p["콘텐츠"] for p in pages}
@@ -568,29 +614,23 @@ def _fill_gsc(wb, gsc, warnings):
             if name not in found:
                 warnings.append(f"Search Console 데이터가 없어 기존 값을 유지했습니다: {label} / {name}")
                 continue
-            r = totals.get((label, name, GSC_TOTAL))
-            if not r:
-                warnings.append(f"'{SHEET_GSC}'에 {GSC_TOTAL} 행 없음: {label} / {name}")
-                continue
             refreshed.add((label, name))
-            for col in GSC_SUMMARY_COLS:
-                out[(r, h[col])] = vals[col]
+            new.append([label, name, GSC_TOTAL] + [vals[c] for c in GSC_SUMMARY_COLS])
         new += [[q[c] for c in GSC_QUERY_COLS] for q in queries if (label, q["콘텐츠"]) in refreshed]
-    wb.write_numbers(SHEET_GSC, out)
 
-    first, last = max(totals.values()) + 1, wb.table_last_row(GSC_TABLE)
+    last = wb.table_last_row(GSC_TABLE)
     kept = [[a, b, q, _num(im), _num(cl), _num(po)]
-            for a, b, q, im, cl, po in wb.read_cells(SHEET_GSC, letters, first, last) if (a, b) not in refreshed]
+            for a, b, q, im, cl, po in wb.read_cells(SHEET_GSC, letters, 2, last) if (a, b) not in refreshed]
     order = {n: k for k, n in enumerate(CONTENTS.values())}
-    merged = sorted(kept + new, key=lambda x: (x[0], order.get(x[1], len(order))))
-    _write_table(wb, SHEET_GSC, letters, first, last, merged, warnings)
+    merged = sorted(kept + new, key=lambda x: (x[2] != GSC_TOTAL, x[0], order.get(x[1], len(order))))
+    _write_table(wb, SHEET_GSC, letters, 2, last, merged, warnings)
 
 
 def fill_report(xlsx: bytes, daily, referrers, gsc=None) -> tuple[bytes, list[str]]:
     """조회한 날짜의 GA4·리퍼러 칸과 조회한 주차의 GSC 칸을 채운 엑셀 bytes, 경고 목록 반환"""
     wb, warnings = Workbook(xlsx), []
     _fill_daily(wb, daily, warnings)
-    _fill_referrers(wb, daily, referrers, warnings)
+    _fill_referrers(wb, daily, referrers)
     if gsc:
         _fill_gsc(wb, gsc, warnings)
     return wb.to_bytes(), warnings

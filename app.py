@@ -1063,7 +1063,7 @@ def render_content_tab(st):
     from google.oauth2.credentials import Credentials as OAuthCredentials
 
     st.caption("GA4 일별 성과·일별 페이지 리퍼러와 Search Console 주별 성과를 조회해 리포트 엑셀의 "
-               "'GA4 일별'·'일별 리퍼러'·'GSC 주간' 시트를 채웁니다.")
+               "'GA4 일별'·'리퍼러 데이터'·'GSC 주간' 시트를 채웁니다.")
 
     token = st.session_state.get("oauth_token") or {}
     if not token.get("access_token"):
@@ -1161,10 +1161,10 @@ def render_content_tab(st):
     with st.expander("집계한 가입 이벤트"):
         st.write(", ".join(st.session_state.get("content_events", [])) or "(없음)")
 
-    st.subheader("일별 리퍼러")
-    st.caption("GA4 기본 채널 그룹별 페이지 리퍼러(콘텐츠 페이지 조회 직전 주소)입니다. 주소의 파라미터는 ntcartSeq만 남기고 합산합니다. "
-               "복사할 때는 '일별 리퍼러' 시트의 첫 빈 행 A열에 붙여넣으세요.")
-    st.dataframe(ref_df.rename(columns={"리퍼러 구분": "기본 채널"}), use_container_width=True, hide_index=True)
+    st.subheader("리퍼러 데이터 (일별)")
+    st.caption("세션 채널 그룹 × 리퍼러 구분 × 페이지 리퍼러(콘텐츠 페이지 조회 직전 주소)입니다. 주소의 파라미터는 ntcartSeq만 남기고 합산합니다. "
+               "복사할 때는 '리퍼러 데이터' 시트의 첫 빈 행 A열에 붙여넣으세요.")
+    st.dataframe(ref_df, use_container_width=True, hide_index=True)
     copy_blocks_buttons(ref_df, cr.REFERRER_COPY_BLOCKS, cr.block_tsv)
 
     gsc = st.session_state.get("content_gsc")
@@ -1187,7 +1187,7 @@ def render_content_tab(st):
 
     st.divider()
     st.subheader("리포트 엑셀에 입력")
-    uploaded = st.file_uploader("KT M모바일_내재화컨텐츠_리포트_GA4일별_GSC주별.xlsx 업로드", type=["xlsx"], key="content_xlsx")
+    uploaded = st.file_uploader("KT M모바일_내재화컨텐츠_리포트 엑셀 업로드", type=["xlsx"], key="content_xlsx")
     if uploaded:
         try:
             filled, warnings = cr.fill_report(uploaded.getvalue(), daily, referrers, gsc)
